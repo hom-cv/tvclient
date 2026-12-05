@@ -7,6 +7,7 @@ import time
 from typing import List, Optional, Tuple, Type
 
 from tvclient.client import FindResult, TVCacheClient
+from tvclient.protocol import FindResponse
 from tvclient.sandbox import Sandbox
 from tvclient.fork_bank import ROOT_ENV_ID, AbstractForkGenerator
 from tvclient.snapshot_policy import (
@@ -15,8 +16,9 @@ from tvclient.snapshot_policy import (
     SnapshotPolicy,
 )
 from tvclient.tool_call import TestToolCall, ToolCall
+from tvclient.reuse_snapshot_policy import ReuseSnapshotPolicy
 
-MAX_RUNTIME_MS = 2**32
+MAX_RUNTIME_MS = 2**32 - 1
 
 
 class TvcacheToolExecutor:
@@ -40,12 +42,21 @@ class TvcacheToolExecutor:
         snapshot_cost_multiplier: float = SNAPSHOT_COST_MULTIPLIER,
         initial_fork_cost_seconds: float = INITIAL_FORK_COST_SECONDS,
         ttl: Optional[int] = None,
+        snapshots_enabled: bool = True,
+        cache_enabled: bool = True,
+        client: Optional[TVCacheClient] = None,
+        snapshot_strategy: str = "adaptive",
+        initial_snapshot_create_seconds: float = 1.0,
+        initial_snapshot_restore_seconds: float = 5.0,
+        initial_sandbox_startup_seconds: float = 1.0,
     ):
-        self.client = TVCacheClient(host, port)
+        self.client = client if client is not None else TVCacheClient(host, port)
+        self.cache_enabled = cache_enabled
         self.tool_call_env_class = tool_call_env_class
         self.tool_call_class = tool_call_class
         self.task_name = task_id
         self.ttl = ttl
+        self.snapshots_enabled = snapshots_enabled and cache_enabled
         # Owns the un-checkpointed replay cost and the adaptive snapshot
         # threshold (backed by the server-side fork-cost EMA).
         self.snapshot_policy = SnapshotPolicy(
@@ -56,6 +67,14 @@ class TvcacheToolExecutor:
             snapshot_cost_multiplier,
             initial_fork_cost_seconds,
         )
+        if snapshot_strategy not in {"adaptive", "reuse"}:
+            raise ValueError("snapshot_strategy must be adaptive or reuse")
+        if snapshot_strategy == "reuse" and not adaptive:
+            raise ValueError("reuse strategy cannot use the fixed-threshold override")
+        self.reuse_snapshots = (ReuseSnapshotPolicy(self.client, task_id,
+            initial_snapshot_create_seconds, initial_snapshot_restore_seconds,
+            initial_sandbox_startup_seconds) if snapshot_strategy == "reuse" and self.snapshots_enabled else None)
+        self.snapshot_decisions = []
         self.rollout_id = str(time.time())
         self.rollout_sandbox: Optional[Sandbox] = None
         # Serialized stateful calls applied to the live sandbox; the invariant
@@ -68,7 +87,8 @@ class TvcacheToolExecutor:
         self._pending_stops: List[asyncio.Task] = []
 
     async def __aenter__(self) -> "TvcacheToolExecutor":
-        await self.client.connect()
+        if self.cache_enabled:
+            await self.client.connect()
         return self
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None:
@@ -110,12 +130,15 @@ class TvcacheToolExecutor:
         stateful_calls = [c for c in history if c.will_mutate_state()]
         path = [c.serialize() for c in stateful_calls] + [current.serialize()]
 
+        if self.reuse_snapshots:
+            await self.reuse_snapshots.observe(self.rollout_id, path)
         cst = time.perf_counter()
-        found = await self.client.find(self.task_name, path)
+        found = (await self.client.find(self.task_name, path) if self.cache_enabled
+                 else FindResult(self.client, self.task_name, FindResponse(None, None, None)))
         cet = time.perf_counter()
 
         async with found:
-            if found.value is not None:
+            if current.is_cacheable() and found.value is not None:
                 self.logger.debug(
                     f"CACHE HIT for task id {self.task_name} at depth {len(path)} "
                     f"in {cet - cst} seconds for rollout {self.rollout_id}"
@@ -128,17 +151,23 @@ class TvcacheToolExecutor:
             )
             # The fork (if any) happens while the lease is held, so the cached
             # sandbox cannot be reclaimed mid-fork.
-            environment, resume_depth = await self._acquire_environment(found, path)
+            if found.sandbox_path == path and len(path) > 1:
+                # The exact snapshot is already after this call. Look for a
+                # checkpoint among the earlier calls.
+                async with await self.client.find(self.task_name, path[:-1]) as earlier:
+                    environment, resume_depth = await self._acquire_environment(earlier, path)
+            else:
+                environment, resume_depth = await self._acquire_environment(found, path)
 
         suffix_calls = stateful_calls[resume_depth:] + [current]
         return await self._execute_and_insert(environment, path, suffix_calls, resume_depth)
 
-    async def test(self, tool_call_history: List[ToolCall]) -> str:
+    async def test(self, tool_call_history: List[ToolCall], cache_result: bool = True) -> str:
         """Returns the (possibly cached) test result for the rollout's history.
 
         Terminal call: the rollout environment is stopped afterwards.
         """
-        test_tool_call = TestToolCall("")
+        test_tool_call = TestToolCall("", cache_result=cache_result)
         result = await self.lookup_or_execute(tool_call_history + [test_tool_call])
         await self._stop_rollout_environment()
         return result
@@ -148,8 +177,10 @@ class TvcacheToolExecutor:
     ) -> Tuple[Sandbox, int]:
         """Picks the deepest valid resume point: forked LPM sandbox, the live
         sandbox (fast-forwarded), or a fresh environment."""
+        history_depth = len(tool_call_list) - 1
         live_usable = (
             self.rollout_sandbox is not None
+            and len(self.sandbox_history) <= history_depth
             and tool_call_list[: len(self.sandbox_history)] == self.sandbox_history
         )
         live_depth = len(self.sandbox_history) if live_usable else 0
@@ -160,7 +191,12 @@ class TvcacheToolExecutor:
         if found.sandbox_id is not None:
             lpm_depth = len(found.sandbox_path)
 
-        if found.sandbox_id is not None and lpm_depth > live_depth:
+        restore_worthwhile = True
+        if self.reuse_snapshots and found.sandbox_id is not None and live_depth < lpm_depth <= history_depth:
+            decision = await self.reuse_snapshots.choose_restore(tool_call_list[:-1], live_depth, live_usable, lpm_depth)
+            self.snapshot_decisions.append({"op": "restore", "path": tool_call_list[:-1], **decision})
+            restore_worthwhile = decision["restore"]
+        if found.sandbox_id is not None and live_depth < lpm_depth <= history_depth and restore_worthwhile:
             lpm_sandbox = await self._fork_environment(found.sandbox_id)
             self._replace_rollout_environment(lpm_sandbox, list(tool_call_list[:lpm_depth]))
             self.logger.debug(
@@ -203,7 +239,10 @@ class TvcacheToolExecutor:
         st = time.perf_counter()
         await lpm_sandbox.start()
         et = time.perf_counter()
-        await self.snapshot_policy.observe_fork(et - st)
+        if self.reuse_snapshots:
+            await self.reuse_snapshots.report("restore", et - st)
+        else:
+            await self.snapshot_policy.observe_fork(et - st)
         self.logger.debug(
             f"[ENV]: Forked {lpm_sandbox.get_id()} from parent {parent_env_id} "
             f"in {et - st:.2f} seconds for rollout {self.rollout_id}"
@@ -223,6 +262,8 @@ class TvcacheToolExecutor:
         st = time.perf_counter()
         await environment.start()
         et = time.perf_counter()
+        if self.reuse_snapshots:
+            await self.reuse_snapshots.report("startup", et - st)
         self.logger.debug(
             f"[ENV]: Started fresh environment {environment.get_id()} "
             f"in {et - st:.2f} seconds for rollout {self.rollout_id}"
@@ -238,7 +279,7 @@ class TvcacheToolExecutor:
     ) -> str:
         """Executes the unmatched suffix in the environment and populates the cache."""
         last_value = None
-        fork_cost_ms = await self.snapshot_policy.prime()
+        fork_cost_ms = await self.snapshot_policy.prime() if self.cache_enabled and not self.reuse_snapshots else None
         if fork_cost_ms is not None:
             self.logger.debug(
                 f"[ENV]: Server fork cost for task {self.task_name} is "
@@ -268,6 +309,8 @@ class TvcacheToolExecutor:
             # Replay would re-pay this call (failed ones included), so it
             # always counts toward the un-checkpointed replay cost.
             self.snapshot_policy.record_execution(runtime_seconds)
+            if self.reuse_snapshots and tool_call.will_mutate_state():
+                await self.reuse_snapshots.report("execute", runtime_seconds, path[:depth])
             self.logger.debug(
                 f"[TOOL EXEC]: Executed tool call {tool_call.serialize()} "
                 f"in {runtime_seconds} seconds for rollout {self.rollout_id}"
@@ -276,7 +319,7 @@ class TvcacheToolExecutor:
             if tool_call.will_mutate_state():
                 self.sandbox_history.append(tool_call.serialize())
 
-            if value.startswith("Failed to execute"):
+            if value.startswith("Failed to execute") or not tool_call.is_cacheable():
                 # Environment-reported failure: keep the rollout going but never cache it.
                 self.logger.debug(
                     f"[TOOL EXEC]: Not caching failed result at depth {depth} "
@@ -301,10 +344,75 @@ class TvcacheToolExecutor:
         value: str,
         runtime_seconds: float,
     ) -> None:
-
+        if not self.cache_enabled:
+            return
+        if self.reuse_snapshots:
+            # Publish tool values immediately; snapshot creation has its own reservation.
+            await self.client.insert(self.task_name, list(path[:depth]), value, None,
+                                     runtime=self._runtime_ms(runtime_seconds), ttl=self.ttl)
+            if tool_call.will_mutate_state():
+                # Check usefulness first: asking the engine for a size can itself
+                # be expensive, so do it only for a useful checkpoint.
+                decision = await self.reuse_snapshots.reserve(self.rollout_id, path[:depth], None)
+                size_query_seconds = 0.
+                if decision.get("reason") == "size_estimate_required":
+                    began = time.perf_counter()
+                    estimate = await environment.estimate_snapshot_size_bytes()
+                    size_query_seconds = time.perf_counter() - began
+                    decision = await self.reuse_snapshots.reserve(self.rollout_id, path[:depth], estimate)
+                    decision["size_query_seconds"] = size_query_seconds
+                self.snapshot_decisions.append({"op": "create", "path": path[:depth], **decision})
+                token = decision.get("token")
+                if token is not None:
+                    stored_copy = None
+                    committed = False
+                    commit_attempted = commit_known = False
+                    try:
+                        began = time.perf_counter()
+                        stored_copy = await environment.fork()
+                        await self.reuse_snapshots.report("create", time.perf_counter() - began + size_query_seconds)
+                        size = stored_copy.get_snapshot_size_bytes()
+                        if size is None:
+                            raise ValueError("reuse snapshot backend must report accounted size")
+                        commit_attempted = True
+                        result = await self.client.snapshot_control("commit", token=token,
+                            sandbox_id=stored_copy.get_id(), snapshot_bytes=size)
+                        committed = result["sandbox_inserted"]
+                        commit_known = True
+                    except Exception as error:
+                        # Snapshot failure cannot turn a successful tool call into
+                        # a failed observation; its value was already published.
+                        self.snapshot_decisions.append({"op": "snapshot_error", "error": repr(error)})
+                        self.logger.warning("Snapshot creation/commit failed: %s", error)
+                    finally:
+                        # Also releases reservations on cancellation/backend failure.
+                        cancel_confirmed = False
+                        try:
+                            await self.client.snapshot_control("cancel", token=token)
+                            cancel_confirmed = True
+                        except Exception as error:
+                            self.logger.warning("Snapshot reservation cleanup failed: %s", error)
+                        safe_to_delete = not committed
+                        if commit_attempted and not commit_known:
+                            # A lost commit reply may still mean the server owns
+                            # this copy. Cancel first to prevent a late commit,
+                            # then check graph/lease ownership before deletion.
+                            safe_to_delete = False
+                            if cancel_confirmed:
+                                try:
+                                    ownership = await self.client.snapshot_control("owns", task=self.task_name,
+                                                                                  sandbox_id=stored_copy.get_id())
+                                    safe_to_delete = not ownership["owned"]
+                                except Exception as error:
+                                    self.logger.warning("Snapshot ownership unresolved; keeping %s: %s",
+                                                        stored_copy.get_id(), error)
+                        if stored_copy is not None and safe_to_delete:
+                            await stored_copy.stop()
+            return
         sandbox_id = None
-        
-        if tool_call.will_mutate_state() and self.snapshot_policy.should_snapshot():
+        snapshot_bytes = None
+
+        if self.snapshots_enabled and tool_call.will_mutate_state() and self.snapshot_policy.should_snapshot():
             unsnapshotted_runtime = self.snapshot_policy.unsnapshotted_runtime
             snapshot_threshold = self.snapshot_policy.threshold()
             fst = time.perf_counter()
@@ -312,14 +420,14 @@ class TvcacheToolExecutor:
             fet = time.perf_counter()
             await self.snapshot_policy.observe_fork(fet - fst)
             sandbox_id = stored_copy.get_id()
+            snapshot_bytes = stored_copy.get_snapshot_size_bytes()
+            size_label = "size unknown" if snapshot_bytes is None else f"{snapshot_bytes} bytes"
             self.logger.debug(
                 f"[ENV]: Storing fork {sandbox_id} after {unsnapshotted_runtime:.2f} "
                 f"seconds of un-checkpointed runtime (threshold {snapshot_threshold:.2f}, "
-                f"fork took {fet - fst:.2f} seconds) for rollout {self.rollout_id}"
+                f"fork took {fet - fst:.2f} seconds, {size_label}) "
+                f"for rollout {self.rollout_id}"
             )
-            # Even if the insert below loses the sandbox race, the state is
-            # checkpointed (by the winner), so the replay debt is paid.
-            self.snapshot_policy.reset()
 
         ist = time.perf_counter()
         insert_result = await self.client.insert(
@@ -329,6 +437,7 @@ class TvcacheToolExecutor:
             sandbox_id,
             runtime=self._runtime_ms(runtime_seconds),
             ttl=self.ttl,
+            snapshot_bytes=snapshot_bytes,
         )
         iet = time.perf_counter()
         self.logger.debug(
@@ -336,11 +445,11 @@ class TvcacheToolExecutor:
             f"for rollout {self.rollout_id}"
         )
 
+        if insert_result.sandbox_inserted or (sandbox_id is not None and snapshot_bytes is None):
+            self.snapshot_policy.reset()
         if sandbox_id is not None and not insert_result.sandbox_inserted:
-            # Another rollout won the race to attach a sandbox at this node;
-            # our copy is unknown to the cache and would otherwise leak.
             self.logger.debug(
-                f"[ENV]: Discarding orphan fork {sandbox_id}: node already had a sandbox"
+                f"[ENV]: Discarding fork {sandbox_id} after the cache declined it"
             )
             self._schedule_stop(
                 self.tool_call_env_class(task_name=self.task_name, env_id=sandbox_id)

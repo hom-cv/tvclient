@@ -1,6 +1,6 @@
 """Binary wire protocol for the TVCache server.
 
-Request op bytes 1-8 and response type bytes 1-8, big-endian, with
+Request op bytes 1-11 and response type bytes 1-9, big-endian, with
 bool-prefixed optional fields. This module only knows how to encode request
 payloads and decode responses from an asyncio.StreamReader; connection
 handling lives in TVCacheClient.
@@ -22,6 +22,7 @@ DRAIN_RECLAIMABLE_SANDBOXES_REQUEST = 7
 LIST_HOT_SANDBOXES_REQUEST = 8
 REPORT_FORK_COST_REQUEST = 9
 GET_FORK_COST_REQUEST = 10
+SNAPSHOT_CONTROL_REQUEST = 11
 
 INSERT_RESULT_RESPONSE = 1
 FIND_RESULT_RESPONSE = 2
@@ -142,6 +143,8 @@ def encode_insert(
     sandbox_id: Optional[str],
     runtime: int,
     ttl: Optional[int] = None,
+    *,
+    snapshot_bytes: Optional[int] = None,
 ) -> bytes:
     encoded = write_u8(INSERT_REQUEST)
     encoded += write_string_u16(task_id)
@@ -152,9 +155,15 @@ def encode_insert(
     if value is not None:
         encoded += write_string_u32(value)
 
-    encoded += write_bool(sandbox_id is not None)
-    if sandbox_id is not None:
+    if sandbox_id is None:
+        if snapshot_bytes is not None:
+            raise ValueError("snapshot_bytes requires a sandbox_id")
+        encoded += write_u8(0)
+    else:
+        encoded += write_u8(1 if snapshot_bytes is None else 2)
         encoded += write_string_u16(sandbox_id)
+        if snapshot_bytes is not None:
+            encoded += struct.pack(">Q", snapshot_bytes)
 
     encoded += write_bool(ttl is not None)
     if ttl is not None:

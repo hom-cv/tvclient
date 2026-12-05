@@ -26,12 +26,17 @@ class SandboxManager:
         self.client = TVCacheClient(host, port)
         self.tool_call_env_class = tool_call_env_class
         self.logger = logging.getLogger(__name__)
+        # A drain transfers ownership out of the server. Keep failed deletions
+        # locally so a transient backend error cannot permanently leak them.
+        self.pending_deletions = {}
 
     async def drain_once(self) -> List[ReclaimableSandbox]:
         """Drains the zero-reference victims and deletes their sandboxes."""
         sandboxes = await self.client.drain_reclaimable_sandboxes()
-
         for sandbox in sandboxes:
+            self.pending_deletions[(sandbox.task_id, sandbox.sandbox_id)] = sandbox
+
+        for key, sandbox in list(self.pending_deletions.items()):
             self.logger.debug(
                 f"Deleting the environment {sandbox.sandbox_id} of task {sandbox.task_id}"
             )
@@ -40,6 +45,7 @@ class SandboxManager:
                     task_name=sandbox.task_id, env_id=sandbox.sandbox_id
                 )
                 await environment.stop()
+                del self.pending_deletions[key]
             except Exception as error:
                 self.logger.debug(
                     f"Failed to remove environment {sandbox.sandbox_id} of task "

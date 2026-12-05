@@ -21,6 +21,10 @@ class ToolCall(ABC):
     def will_mutate_state(self) -> bool:
         return True
 
+    def is_cacheable(self) -> bool:
+        """Allow a workload to exclude commands with unsafe or unknown reuse."""
+        return True
+
     def serialize(self) -> str:
         # sort_keys makes the serialization canonical so the same logical call
         # always produces the same cache key.
@@ -34,11 +38,18 @@ class TestToolCall(ToolCall):
     a stateful chain and a post-test sandbox snapshot would be useless.
     """
 
-    def __init__(self, command: str = ""):
+    def __init__(self, command: str = "", cache_result: bool = True):
         self.command = command
+        self.cache_result = cache_result
 
     def to_dict(self) -> dict:
-        return {"TV_CACHE_TOOL_TYPE": "TESTING TOOL"}
+        result = {"TV_CACHE_TOOL_TYPE": "TESTING TOOL"}
+        if self.command:
+            result["command"] = self.command
+        return result
+
+    def is_cacheable(self) -> bool:
+        return self.cache_result
 
     def will_mutate_state(self) -> bool:
         return False

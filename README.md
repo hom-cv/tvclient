@@ -1,4 +1,12 @@
+## Online snapshot strategy
+
+Use `TvcacheToolExecutor(..., snapshot_strategy="reuse")` with a backend that implements `estimate_snapshot_size_bytes()` and reports the actual accounted snapshot size. The Rust server checks observed continuation reuse, creation and restore costs, then reserves budget before creation. Restores are used only if cheaper than rebuilding. All clients sharing a cache must use the updated server (protocol operation 11).
+
+For terminal workloads, `tvclient.layered_podman_sandbox.LayeredPodmanSandbox` saves shared image layers and restores directly from the saved image. Configure the same task images and snapshot directory as `PodmanSandbox`. The archive backend and library's `adaptive` default remain available for compatibility. Layer accounting is logical bytes beyond the shared task base plus metadata, not physical storage or RAM. See [setup and exact snapshot rules](https://github.com/hom-cv/tvcache-rust/blob/cache-policy-baselines/analysis/pilot/SIMULATION.md).
+
 # tvclient
+
+`TvcacheToolExecutor(..., snapshots_enabled=False)` runs a result-only cache. `executor.test(history, cache_result=False)` runs an independent verifier and rebuilds any missing sandbox state first. Workloads can override `ToolCall.is_cacheable()` to exclude unsafe results. These options are shared with the corrected CPU replay.
 
 Async Python client for the **TVCache** server. It caches and forks *stateful*
 tool-call execution across agentic rollouts, so identical rollout prefixes run
@@ -68,6 +76,10 @@ Construction conventions the executor relies on:
 
 The cache only ever stores **cold snapshot handles** (`(await env.fork()).get_id()`).
 `fork()` is non-destructive: the live sandbox keeps running.
+To charge snapshot storage to the cache budget, record the stored byte size
+in `fork()` and return it from `get_snapshot_size_bytes()` on the cold handle.
+Backends with unknown sizes return `None` and incur the handle charge only.
+The server must support sized inserts to accept a reported byte size.
 
 ```python
 from tvclient import Sandbox, ToolCall
@@ -170,3 +182,66 @@ await manager.run_drain_loop(interval_seconds=5, stop_event=stop)  # delete drai
 | `SandboxManager` | Single per-server eviction + deletion loop. |
 | `TVCacheClient` / `FindResult` | Low-level typed async client for direct server access. |
 | `FindResponse`, `InsertResult`, `SandboxCandidate`, `ReclaimableSandbox`, `SandboxEvictionRecord`, `TVCacheServerError` | Protocol/response types. |
+
+## Podman filesystem snapshots
+
+The included Podman backend runs shell calls in rootless Podman. Use a pinned
+local image and a versioned task ID that identifies the initial state and
+verifier. Configure the same mappings and snapshot directory for all workers
+sharing that cache server. Run one `SandboxManager` for eviction cleanup.
+
+```python
+from pathlib import Path
+
+from tvclient import TvcacheToolExecutor
+from tvclient.podman_sandbox import PodmanSandbox, ShellToolCall
+
+
+class ShellSandbox(PodmanSandbox):
+    task_images = {"task-v1": ("localhost/task:version-1", "/app")}
+    task_verifiers = {"task-v1": "/app/verify.sh"}
+    snapshot_directory = Path("/path/to/tvcache-snapshots")
+
+
+async def run():
+    async with TvcacheToolExecutor(ShellSandbox, ShellToolCall, "task-v1") as executor:
+        calls = [ShellToolCall("printf hello > output.txt")]
+        await executor.lookup_or_execute(calls)
+        return await executor.test(calls)
+```
+
+The backend exports each retained snapshot as a tar archive and reports its
+byte length to TVCache. To resume, it imports the archive into a fresh
+container. A small JSON sidecar preserves root-directory timestamps that the
+container engine changes at startup; its bytes count toward the snapshot
+size, and cleanup removes both files. `initial_root_mtime` optionally fixes
+fresh-container root timestamps as part of a versioned task setup. Restores
+use the saved timestamp, including changes made by tools.
+The archive restores filesystem changes. Processes, sockets,
+mounts, and interactive shell state stay outside this model. Containers
+start with networking disabled by default. The workload owns image
+preparation and controls which commands are safe to reuse.
+
+The Podman smoke test creates a snapshot, restores it in a second rollout,
+checks the continued state, and verifies archive deletion after eviction.
+Run it against a dedicated, empty TVCache server with a local image that
+contains `/bin/sh`, `cat`, `sleep`, and a writable `/tmp`.
+
+```sh
+python ../tvcache-rust/tests/test_podman_sandbox.py localhost/task:version-1
+```
+
+Add `--adaptive` to test the normal snapshot threshold with a 2.1 second CPU
+wait. The default forces a snapshot for a short diagnostic. Neither test is
+a policy benchmark.
+
+`TvcacheToolExecutor(..., cache_enabled=False)` runs through the same sandbox
+execution path without connecting to TVCache, inserting values, or creating
+snapshots. Replay uses it for the cache-off baseline. An optional `client=`
+accepts a normal `TVCacheClient` subclass for measurement. Configure
+`PodmanSandbox.tool_timeout_seconds` and `verifier_timeout_seconds` when the
+workload needs time limits; the timeout runs inside the container so stopping
+the host CLI does not leave a timed-out shell executing in the sandbox.
+
+`SandboxManager.pending_deletions` retains failed deletions for retry on the
+next drain. Check that it is empty before declaring final cleanup complete.

@@ -150,9 +150,13 @@ class TVCacheClient:
         sandbox_id: Optional[str],
         runtime: int,
         ttl: Optional[int] = None,
+        *,
+        snapshot_bytes: Optional[int] = None,
     ) -> InsertResult:
         response = await self._send_request(
-            protocol.encode_insert(task_id, path, value, sandbox_id, runtime, ttl)
+            protocol.encode_insert(
+                task_id, path, value, sandbox_id, runtime, ttl, snapshot_bytes=snapshot_bytes
+            )
         )
         return self._expect(response, InsertResult)
 
@@ -214,6 +218,13 @@ class TVCacheClient:
         """The task's fork-cost EMA in milliseconds; 0 means no samples yet."""
         response = await self._send_request(protocol.encode_get_fork_cost(task_id))
         return self._expect(response, ForkCost).fork_cost_ms
+
+    async def snapshot_control(self, op: str, **fields) -> dict:
+        """Shared online snapshot planner and budget reservations (server op 11)."""
+        payload = json.dumps({"op": op, **fields}, separators=(",", ":"))
+        response = await self._send_request(protocol.write_u8(protocol.SNAPSHOT_CONTROL_REQUEST)
+                                            + protocol.write_string_u32(payload))
+        return json.loads(self._expect(response, JsonResponse).json)
 
     async def dump_all(self) -> dict:
         st = time.perf_counter()

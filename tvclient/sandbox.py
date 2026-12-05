@@ -31,6 +31,17 @@ class Sandbox(ABC):
     def get_id(self) -> str:
         return self.env_id
 
+    def get_snapshot_size_bytes(self) -> Optional[int]:
+        """Return the stored byte size of this cold snapshot, or None if unknown.
+
+        Backends can record the size while creating the snapshot in fork().
+        """
+        return None
+
+    async def estimate_snapshot_size_bytes(self) -> Optional[int]:
+        """Conservative pre-creation budget estimate, or None if unavailable."""
+        return None
+
     @abstractmethod
     async def start(self) -> None:
         """Materializes a live sandbox and sets env_id to the running sandbox.
